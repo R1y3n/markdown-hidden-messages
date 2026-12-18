@@ -1,0 +1,366 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hidden MD Message Editor</title>
+  <style>
+    :root { --bg:#0f1115; --panel:#171a21; --muted:#8b93a1; --fg:#e8ecf1; --accent:#5cc8ff; --ok:#57d38c; --warn:#ffbf69; --border:#2a2f3a; }
+    * { box-sizing: border-box; }
+    body { margin:0; font:14px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background:var(--bg); color:var(--fg); }
+    .wrap { max-width: 1100px; margin: 24px auto; padding: 0 16px; }
+    h1 { font-size: 20px; margin: 0 0 4px; font-weight: 700; }
+    p.sub { margin:0 0 16px; color:var(--muted); }
+    .grid { display:grid; grid-template-columns: 1fr 1fr; gap:14px; }
+    .panel { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:14px; min-width:0; }
+    .panel h2 { font-size:13px; margin:0 0 10px; color:var(--accent); text-transform:uppercase; letter-spacing:.06em; }
+    label { display:block; color:var(--muted); font-size:12px; margin-bottom:6px; }
+    textarea, input[type="text"] { width:100%; background:#0c0e13; color:var(--fg); border:1px solid var(--border); border-radius:8px; padding:10px; font:inherit; }
+    textarea { min-height: 280px; resize:vertical; }
+    textarea.small { min-height: 140px; }
+    .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:10px; }
+    button { background:#1e2633; color:var(--fg); border:1px solid #3a4456; border-radius:8px; padding:8px 12px; font:inherit; cursor:pointer; }
+    button:hover { border-color:var(--accent); }
+    button.primary { background:#163247; border-color:#2a6a8f; color:#cfeeff; }
+    button.good { background:#163024; border-color:#2f7a54; color:#cffee3; }
+    .muted { color:var(--muted); font-size:12px; }
+    .status { margin-top:8px; font-size:12px; color:var(--muted); min-height:18px; white-space:pre-wrap; }
+    .status.ok { color:var(--ok); }
+    .status.warn { color:var(--warn); }
+    .msg-list { display:flex; flex-direction:column; gap:10px; }
+    .msg-card { border:1px solid var(--border); border-radius:8px; padding:10px; background:#12151b; }
+    .msg-meta { font-size:11px; color:var(--muted); margin-bottom:6px; word-break:break-word; }
+    .msg-card .row { margin-top:8px; }
+    .pill { display:inline-block; padding:2px 8px; border-radius:999px; background:#1a2230; color:#9ec9ff; font-size:11px; margin-left:6px; }
+    .full { grid-column: 1 / -1; }
+    input[type="file"] { font:inherit; color:var(--muted); font-size:12px; }
+    @media (max-width: 860px) { .grid { grid-template-columns: 1fr; } .full { grid-column:auto; } }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Hidden MD Message Editor</h1>
+    <p class="sub">Reveal, edit, or replace zero-width hidden messages in Markdown. Edits touch only the hidden payload bytes, so the rest of the MD stays intact.</p>
+
+    <div class="grid">
+      <div class="panel">
+        <h2>1. Load Markdown</h2>
+        <label for="mdIn">Paste markdown or load a file</label>
+        <textarea id="mdIn" spellcheck="false" placeholder="Paste your README.md here..."></textarea>
+        <div class="row">
+          <input id="fileIn" type="file" accept=".md,.markdown,.txt,text/plain,text/markdown">
+          <button id="btnScan" class="primary">Scan for hidden messages</button>
+          <button id="btnClear">Clear</button>
+        </div>
+        <div id="loadStatus" class="status"></div>
+      </div>
+
+      <div class="panel">
+        <h2>2. Found messages <span id="countPill" class="pill">0</span></h2>
+        <div id="msgList" class="msg-list">
+          <div class="muted">No scan yet. Load markdown and click "Scan for hidden messages".</div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>3. Add / replace entirely</h2>
+        <label for="newMsg">Message text</label>
+        <input id="newMsg" type="text" value="im hidden :)" spellcheck="false">
+        <div class="row">
+          <button id="btnAppend" class="good">Append new hidden message to end</button>
+          <button id="btnReplaceAll">Replace ALL found with this message</button>
+        </div>
+        <p class="muted" style="margin-top:10px;">
+          "Append" adds a new encoded payload at the end of the document. "Replace ALL" rewrites every detected payload in place (other content unchanged).
+        </p>
+        <div id="editStatus" class="status"></div>
+      </div>
+
+      <div class="panel">
+        <h2>4. Result (this is what gets downloaded)</h2>
+        <label for="mdOut">Output markdown</label>
+        <textarea id="mdOut" class="small" spellcheck="false" placeholder="Result will appear here after Scan/Apply..."></textarea>
+        <div class="row">
+          <button id="btnCopy" class="primary">Copy result</button>
+          <button id="btnDownload">Download .md</button>
+          <button id="btnUseAsInput">Use result as input</button>
+        </div>
+        <div id="outStatus" class="status"></div>
+      </div>
+    </div>
+  </div>
+
+<script>
+(() => {
+  // Encoding: UTF-8 bytes, 8 bits each.
+  // '0' -> U+200B (ZWSP), '1' -> U+200C (ZWNJ), wrapped with U+200D (ZWJ).
+  const ZW0 = '\u200B'; // zero-width space
+  const ZW1 = '\u200C'; // zero-width non-joiner
+  const ZWJ = '\u200D'; // zero-width joiner (marker)
+
+  function encode(msg) {
+    const bytes = new TextEncoder().encode(msg);
+    let out = ZWJ;
+    for (const b of bytes) {
+      const bin = b.toString(2).padStart(8, '0');
+      for (let j = 0; j < 8; j++) out += bin[j] === '0' ? ZW0 : ZW1;
+    }
+    out += ZWJ;
+    return out;
+  }
+
+  function decodePayload(payload) {
+    let bits = '';
+    for (let i = 0; i < payload.length; i++) {
+      const c = payload[i];
+      if (c === ZW0) bits += '0';
+      else if (c === ZW1) bits += '1';
+    }
+    if (bits.length === 0 || bits.length % 8 !== 0) return null;
+    const bytes = new Uint8Array(bits.length / 8);
+    for (let i = 0; i < bytes.length; i++) {
+      bytes[i] = parseInt(bits.slice(i * 8, i * 8 + 8), 2);
+    }
+    try {
+      return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    } catch (e) {
+      return Array.from(bytes).map(b => String.fromCharCode(b)).join('');
+    }
+  }
+
+  function isZw(c) { return c === ZW0 || c === ZW1 || c === ZWJ; }
+
+  function scan(text) {
+    const results = [];
+    let i = 0;
+    while (i < text.length) {
+      if (isZw(text[i])) {
+        let j = i;
+        while (j < text.length && isZw(text[j])) j++;
+        const seq = text.slice(i, j);
+        const hasBits = seq.indexOf(ZW0) !== -1 || seq.indexOf(ZW1) !== -1;
+        if (hasBits) {
+          results.push({
+            start: i,
+            end: j,
+            raw: seq,
+            decoded: decodePayload(seq),
+            context: contextAround(text, i, j, 30)
+          });
+        }
+        i = j;
+      } else {
+        i++;
+      }
+    }
+    return results;
+  }
+
+  function contextAround(text, start, end, radius) {
+    const before = text.slice(Math.max(0, start - radius), start);
+    const after = text.slice(end, Math.min(text.length, end + radius));
+    const vis = (s) => s.replace(/\n/g, '\\n').replace(/\t/g, '\\t');
+    return vis(before) + '[HIDDEN]' + vis(after);
+  }
+
+  const mdIn = document.getElementById('mdIn');
+  const mdOut = document.getElementById('mdOut');
+  const msgList = document.getElementById('msgList');
+  const countPill = document.getElementById('countPill');
+  const loadStatus = document.getElementById('loadStatus');
+  const editStatus = document.getElementById('editStatus');
+  const outStatus = document.getElementById('outStatus');
+  const newMsg = document.getElementById('newMsg');
+
+  let currentMatches = [];
+  let currentText = '';
+
+  function setStatus(el, text, cls) {
+    el.textContent = text;
+    el.className = 'status' + (cls ? ' ' + cls : '');
+  }
+
+  function escapeHtml(s) {
+    return String(s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function renderMatches() {
+    countPill.textContent = String(currentMatches.length);
+    if (currentMatches.length === 0) {
+      msgList.innerHTML = '<div class="muted">No hidden messages found.</div>';
+      return;
+    }
+    msgList.innerHTML = '';
+    currentMatches.forEach((m, idx) => {
+      const card = document.createElement('div');
+      card.className = 'msg-card';
+      const decodedLabel = m.decoded === null ? '(could not decode)' : '"' + m.decoded + '"';
+      card.innerHTML = `
+        <div class="msg-meta">#${idx + 1} &middot; pos ${m.start}-${m.end} &middot; ${m.raw.length} zero-width chars &middot; decoded: <strong>${escapeHtml(decodedLabel)}</strong></div>
+        <div class="msg-meta">context: <code>${escapeHtml(m.context)}</code></div>
+        <label for="edit_${idx}">Edit message</label>
+        <input id="edit_${idx}" type="text" value="${escapeHtml(m.decoded === null ? '' : m.decoded)}" spellcheck="false">
+        <div class="row">
+          <button class="primary" data-action="apply" data-idx="${idx}">Apply (update result)</button>
+          <button data-action="delete" data-idx="${idx}">Remove payload</button>
+        </div>
+      `;
+      msgList.appendChild(card);
+    });
+
+    msgList.querySelectorAll('button[data-action]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.getAttribute('data-idx'));
+        const action = btn.getAttribute('data-action');
+        if (action === 'apply') applyEdit(idx);
+        if (action === 'delete') removePayload(idx);
+      });
+    });
+  }
+
+  function setWorkingText(next, statusMsg) {
+    currentText = next;
+    mdIn.value = next;      // keep input in sync so a later Scan doesn't revert
+    mdOut.value = next;     // this is what Copy/Download uses
+    currentMatches = scan(currentText);
+    renderMatches();
+    if (statusMsg) setStatus(editStatus, statusMsg, 'ok');
+    setStatus(outStatus, 'Result updated (' + next.length + ' chars). Ready to copy/download.', 'ok');
+  }
+
+  function applyEdit(idx) {
+    const m = currentMatches[idx];
+    if (!m) return;
+    const input = document.getElementById('edit_' + idx);
+    const newValue = input.value;
+    const newPayload = encode(newValue);
+    const next = currentText.slice(0, m.start) + newPayload + currentText.slice(m.end);
+    setWorkingText(next, `Applied edit to message #${idx + 1} -> "${newValue}". Only that payload changed.`);
+  }
+
+  function removePayload(idx) {
+    const m = currentMatches[idx];
+    if (!m) return;
+    let next = currentText.slice(0, m.start) + currentText.slice(m.end);
+    // If payload was on its own line, remove the empty line left behind.
+    next = next.replace(/\n[ \t]*\n([ \t]*\n)/g, '\n$1');
+    setWorkingText(next, `Removed payload #${idx + 1}.`);
+  }
+
+  document.getElementById('btnScan').addEventListener('click', () => {
+    const text = mdIn.value;
+    if (!text) { setStatus(loadStatus, 'Input is empty.', 'warn'); return; }
+    currentText = text;
+    currentMatches = scan(currentText);
+    renderMatches();
+    mdOut.value = text; // show scanned source as current result baseline
+    setStatus(loadStatus, `Scanned ${text.length} chars. Found ${currentMatches.length} hidden message(s).`, currentMatches.length ? 'ok' : 'warn');
+    setStatus(outStatus, 'Result set to scanned input. Apply an edit to change it.', '');
+  });
+
+  document.getElementById('btnClear').addEventListener('click', () => {
+    mdIn.value = '';
+    mdOut.value = '';
+    currentMatches = [];
+    currentText = '';
+    renderMatches();
+    setStatus(loadStatus, 'Cleared.', '');
+    setStatus(editStatus, '', '');
+    setStatus(outStatus, '', '');
+  });
+
+  document.getElementById('fileIn').addEventListener('change', (e) => {
+    const f = e.target.files && e.target.files[0];
+    if (!f) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      mdIn.value = String(reader.result || '');
+      setStatus(loadStatus, `Loaded file: ${f.name} (${mdIn.value.length} chars). Click "Scan for hidden messages".`, 'ok');
+    };
+    reader.readAsText(f);
+  });
+
+  document.getElementById('btnAppend').addEventListener('click', () => {
+    const base = mdOut.value || mdIn.value || currentText;
+    if (!base) { setStatus(editStatus, 'Nothing to append to. Load markdown first.', 'warn'); return; }
+    const msg = newMsg.value;
+    if (!msg) { setStatus(editStatus, 'Message is empty.', 'warn'); return; }
+    const payload = encode(msg);
+    const sep = base.endsWith('\n') ? '' : '\n';
+    const next = base + sep + payload + '\n';
+    setWorkingText(next, `Appended hidden message: "${msg}"`);
+  });
+
+  document.getElementById('btnReplaceAll').addEventListener('click', () => {
+    const base = mdOut.value || mdIn.value || currentText;
+    if (!base) { setStatus(editStatus, 'Nothing to modify. Load markdown first.', 'warn'); return; }
+    const msg = newMsg.value;
+    if (!msg) { setStatus(editStatus, 'Message is empty.', 'warn'); return; }
+    const matches = scan(base);
+    if (matches.length === 0) {
+      setStatus(editStatus, 'No hidden messages found to replace. Use Append instead.', 'warn');
+      return;
+    }
+    let next = base;
+    for (let i = matches.length - 1; i >= 0; i--) {
+      const m = matches[i];
+      next = next.slice(0, m.start) + encode(msg) + next.slice(m.end);
+    }
+    setWorkingText(next, `Replaced ${matches.length} hidden message(s) with "${msg}". Rest of MD untouched.`);
+  });
+
+  function getResult() {
+    // Prefer the explicit output box; fall back to current working text.
+    return mdOut.value || currentText || mdIn.value || '';
+  }
+
+  document.getElementById('btnCopy').addEventListener('click', async () => {
+    const text = getResult();
+    if (!text) { setStatus(outStatus, 'Nothing to copy.', 'warn'); return; }
+    try {
+      await navigator.clipboard.writeText(text);
+      setStatus(outStatus, 'Copied to clipboard (' + text.length + ' chars).', 'ok');
+    } catch (e) {
+      mdOut.focus();
+      mdOut.select();
+      document.execCommand('copy');
+      setStatus(outStatus, 'Copied (fallback, ' + text.length + ' chars).', 'ok');
+    }
+  });
+
+  document.getElementById('btnDownload').addEventListener('click', () => {
+    const text = getResult();
+    if (!text) { setStatus(outStatus, 'Nothing to download.', 'warn'); return; }
+    // Sync output box so it's obvious what was downloaded
+    mdOut.value = text;
+    const blob = new Blob([text], { type: 'text/markdown;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'README.md';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(a.href);
+    setStatus(outStatus, 'Downloaded README.md (' + text.length + ' chars).', 'ok');
+  });
+
+  document.getElementById('btnUseAsInput').addEventListener('click', () => {
+    const text = getResult();
+    if (!text) { setStatus(outStatus, 'No result to use.', 'warn'); return; }
+    mdIn.value = text;
+    currentText = text;
+    currentMatches = scan(currentText);
+    renderMatches();
+    mdOut.value = text;
+    setStatus(loadStatus, 'Result loaded as input and rescanned.', 'ok');
+  });
+
+  renderMatches();
+})();
+</script>
+</body>
+</html>
